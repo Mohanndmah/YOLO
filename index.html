@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YOLO Detector</title>
+<style>
+body{margin:0;padding:16px;font-family:system-ui,sans-serif;background:#0f172a;color:#f1f5f9;text-align:center}
+canvas{width:100%;max-width:600px;border-radius:12px;background:#1e293b}
+button,label.b{display:inline-block;margin:6px;padding:14px 20px;border:0;border-radius:10px;background:#22d3ee;color:#0f172a;font:600 16px system-ui}
+button:disabled,.off{opacity:.4;pointer-events:none}
+input[type=file]{display:none}
+</style>
+</head>
+<body>
+<h2>🎯 YOLO Object Detection</h2>
+<p id="status">Loading model…</p>
+<canvas id="view" width="640" height="480"></canvas>
+<div>
+<button id="cam" disabled>Start camera</button>
+<label class="b off" id="pick">Choose photo<input type="file" id="file" accept="image/*"></label>
+</div>
+<p id="counts"></p>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.webgpu.min.js"></script>
+<script>
+const NAMES = "person,bicycle,car,motorcycle,airplane,bus,train,truck,boat,traffic light,fire hydrant,stop sign,parking meter,bench,bird,cat,dog,horse,sheep,cow,elephant,bear,zebra,giraffe,backpack,umbrella,handbag,tie,suitcase,frisbee,skis,snowboard,sports ball,kite,baseball bat,baseball glove,skateboard,surfboard,tennis racket,bottle,wine glass,cup,fork,knife,spoon,bowl,banana,apple,sandwich,orange,broccoli,carrot,hot dog,pizza,donut,cake,chair,couch,potted plant,bed,dining table,toilet,tv,laptop,mouse,remote,keyboard,cell phone,microwave,oven,toaster,sink,refrigerator,book,clock,vase,scissors,teddy bear,hair drier,toothbrush".split(",");
+const $ = id => document.getElementById(id);
+const view = $("view"), ctx = view.getContext("2d");
+const small = document.createElement("canvas");
+small.width = small.height = 640;
+const sctx = small.getContext("2d", { willReadFrequently: true });
+const video = document.createElement("video");
+video.muted = true;
+video.playsInline = true;
+ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
+let session, stream = null, run = 0, queue = Promise.resolve();
+
+async function load() {
+  try {
+    try { session = await ort.InferenceSession.create("model.onnx", { executionProviders: ["webgpu"] }); }
+    catch { session = await ort.InferenceSession.create("model.onnx", { executionProviders: ["wasm"] }); }
+    $("status").textContent = "Ready";
+    $("cam").disabled = false;
+    $("pick").classList.remove("off");
+  } catch (e) { $("status").textContent = "Could not load the model: " + e.message; }
+}
+
+const overlap = (a, b) => {
+  const w = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
+  const h = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+  return w * h / (a.w * a.h + b.w * b.h - w * h);
+};
+
+// One inference at a time; stale results are dropped using the run number.
+function detect(source, width, height, id) {
+  queue = queue.then(async () => {
+    if (id !== run) return;
+    const frame = document.createElement("canvas");
+    frame.width = width; frame.height = height;
+    frame.getContext("2d").drawImage(source, 0, 0, width, height);
+    const scale = 640 / Math.max(width, height);
+    sctx.fillStyle = "#727272";
+    sctx.fillRect(0, 0, 640, 640);
+    sctx.drawImage(frame, 0, 0, width * scale, height * scale);
+    const px = sctx.getImageData(0, 0, 640, 640).data, n = 640 * 640;
+    const input = new Float32Array(3 * n);
+    for (let i = 0; i < n; i++)
+      for (let c = 0; c < 3; c++) input[c * n + i] = px[i * 4 + c] / 255;
+    const out = await session.run({ [session.inputNames[0]]: new ort.Tensor("float32", input, [1, 3, 640, 640]) });
+    if (id !== run) return;
+    const d = out[session.outputNames[0]].data, total = 8400, found = [];
+    for (let i = 0; i < total; i++) {
+      let score = 0, cls = 0;
+      for (let c = 0; c < 80; c++) {
+        const s = d[(4 + c) * total + i];
+        if (s > score) { score = s; cls = c; }
+      }
+      if (score < 0.4) continue;
+      const w = d[2 * total + i] / scale, h = d[3 * total + i] / scale;
+      found.push({ x: d[i] / scale - w / 2, y: d[total + i] / scale - h / 2, w, h, score, cls });
+    }
+    const kept = [];
+    found.sort((a, b) => b.score - a.score).forEach(f => {
+      if (!kept.some(k => k.cls === f.cls && overlap(k, f) > 0.45)) kept.push(f);
+    });
+    draw(frame, kept);
+  }).catch(e => { $("status").textContent = "Error: " + e.message; });
+  return queue;
+}
+
+function draw(frame, boxes) {
+  view.width = frame.width; view.height = frame.height;
+  ctx.drawImage(frame, 0, 0);
+  const size = Math.max(14, view.width / 35), counts = {};
+  ctx.lineWidth = size / 5;
+  ctx.font = "bold " + size + "px system-ui";
+  for (const b of boxes) {
+    const name = NAMES[b.cls], text = name + " " + b.score.toFixed(2);
+    counts[name] = (counts[name] || 0) + 1;
+    ctx.strokeStyle = ctx.fillStyle = "#22d3ee";
+    ctx.strokeRect(b.x, b.y, b.w, b.h);
+    const top = Math.max(0, b.y - size - 4);
+    ctx.fillRect(b.x, top, ctx.measureText(text).width + 8, size + 4);
+    ctx.fillStyle = "#0f172a";
+    ctx.fillText(text, b.x + 4, top + size - 1);
+  }
+  $("counts").textContent = Object.entries(counts).map(([k, v]) => k + ": " + v).join("  •  ") || "No objects";
+}
+
+function stop() {
+  run++;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null;
+  $("cam").textContent = "Start camera";
+}
+
+$("cam").onclick = async () => {
+  if (stream) return stop();
+  $("cam").disabled = true;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+    video.srcObject = stream;
+    await video.play();
+    $("cam").textContent = "Stop camera";
+    const id = ++run;
+    const loop = async () => {
+      if (id !== run) return;
+      await detect(video, video.videoWidth, video.videoHeight, id);
+      requestAnimationFrame(loop);
+    };
+    loop();
+  } catch (e) { stop(); $("status").textContent = "Camera error: " + e.message; }
+  $("cam").disabled = false;
+};
+
+$("file").onchange = async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  stop();
+  try {
+    const img = await createImageBitmap(file);
+    const k = Math.min(1, 1280 / Math.max(img.width, img.height));
+    detect(img, Math.round(img.width * k), Math.round(img.height * k), run);
+  } catch { $("status").textContent = "Could not read this photo."; }
+  e.target.value = "";
+};
+load();
+</script>
+</body>
+</html>
